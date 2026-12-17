@@ -1164,6 +1164,7 @@ impl WinitWindowWrapper {
 
     pub fn animate_frame(&mut self, window_id: WindowId, dt: f32) -> bool {
         tracy_zone!("animate_frame", 0);
+        let content_rect = self.get_content_pixel_rect_from_window(window_id);
         let route = match self.routes.get(&window_id) {
             Some(route) => route,
             None => return false,
@@ -1174,6 +1175,7 @@ impl WinitWindowWrapper {
 
         let res = renderer.animate_frame(
             &self.get_grid_rect_from_window(window_id, grid_scale, GridSize::default()),
+            &content_rect,
             dt,
         );
         tracy_plot!("animate_frame", res as u8 as f64);

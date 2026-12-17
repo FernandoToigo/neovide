@@ -476,12 +476,14 @@ impl Renderer {
                     if let Some(style) = &scrollbar
                         && window.id != BASE_GRID_ID
                     {
-                        window.draw_scrollbar(root_canvas, grid_scale, style);
+                        window.draw_scrollbar(root_canvas, grid_scale, style, clip);
                     }
                     root_canvas.restore();
                     if let Some(clip) = clip {
                         details.region.min.y = details.region.min.y.max(clip.min.y);
                         details.region.max.y = details.region.max.y.min(clip.max.y);
+                        details.inner_y_range.0 = details.inner_y_range.0.max(clip.min.y);
+                        details.inner_y_range.1 = details.inner_y_range.1.min(clip.max.y);
                     }
                     details
                 };
@@ -503,7 +505,7 @@ impl Renderer {
                     let band_part = draw(window, Some(below));
                     window.pixel_shift_y = 0.0;
                     vec![upper_part, band_part]
-                } else if (region.max.y - (band.split_y + band.shift)).abs() < 0.5 {
+                } else if is_bottom_partial_window(window, grid_scale, band) {
                     vec![draw(window, Some(above))]
                 } else {
                     vec![draw(window, None)]
@@ -625,7 +627,25 @@ impl Renderer {
         root_canvas.restore();
     }
 
-    pub fn animate_frame(&mut self, grid_rect: &GridRect<f32>, dt: f32) -> bool {
+    pub fn animate_frame(
+        &mut self,
+        grid_rect: &GridRect<f32>,
+        content_region: &PixelRect<f32>,
+        dt: f32,
+    ) -> bool {
+        let grid_scale = self.grid_renderer.grid_scale;
+        let window_settings = self.settings.get::<WindowSettings>();
+        let bottom_band = if window_settings.grid_valign == GridVAlign::Partial {
+            find_bottom_band(&self.rendered_windows, grid_scale, content_region)
+        } else {
+            None
+        };
+        self.bottom_band = bottom_band;
+
+        let cursor = self.cursor_renderer.cursor();
+        let cursor_window = cursor.parent_window_id;
+        let cursor_row = cursor.grid_position.1 as u32;
+
         let windows = {
             let (mut root_windows, mut floating_windows): (
                 Vec<&mut RenderedWindow>,
@@ -647,11 +667,22 @@ impl Renderer {
         let settings = self.settings.get::<RendererSettings>();
         // Clippy recommends short-circuiting with any which is not what we want
         #[allow(clippy::unnecessary_fold)]
-        let mut animating =
-            windows.fold(false, |acc, window| acc | window.animate(&settings, grid_rect, dt));
+        let mut animating = windows.fold(false, |acc, window| {
+            let window_animating = window.animate(&settings, grid_rect, dt);
+            let partial_shift = bottom_band
+                .filter(|&band| is_bottom_partial_window(window, grid_scale, band))
+                .map(|band| band.shift);
+            let window_cursor_row = (window.id == cursor_window).then_some(cursor_row);
+            let partial_animating = window.update_partial_shift(
+                partial_shift,
+                window_cursor_row,
+                settings.scroll_animation_length,
+                dt,
+            );
+            acc | window_animating | partial_animating
+        });
 
         let windows = &self.rendered_windows;
-        let grid_scale = self.grid_renderer.grid_scale;
         self.cursor_renderer.update_cursor_destination(grid_scale, windows, self.bottom_band);
 
         animating |= self.cursor_renderer.animate(&self.current_mode, &self.grid_renderer, dt);
@@ -916,6 +947,18 @@ fn find_bottom_band(
         .map(|window| window.pixel_region(grid_scale).max.y)
         .fold(f32::NEG_INFINITY, f32::max);
     windows_bottom.is_finite().then_some(BottomBand { split_y: windows_bottom - shift, shift })
+}
+
+fn is_bottom_partial_window(
+    window: &RenderedWindow,
+    grid_scale: GridScale,
+    band: BottomBand,
+) -> bool {
+    !window.hidden
+        && window.id != BASE_GRID_ID
+        && window.anchor_info.is_none()
+        && window.window_type == WindowType::Editor
+        && (window.pixel_region(grid_scale).max.y - (band.split_y + band.shift)).abs() < 0.5
 }
 
 pub fn is_rightmost_window_edge(region_max_x: f32, max_x: f32) -> bool {
@@ -1426,5 +1469,78 @@ mod tests {
         style.blend = 20;
         renderer.grid_renderer.default_style = Arc::new(style);
         assert!(renderer.default_background_alpha() < 255);
+    }
+
+    #[test]
+    fn partial_valign_shifts_bottom_window_and_cursor_when_cursor_hits_last_row() {
+        let mut renderer = create_renderer();
+        renderer.settings.register::<cursor_renderer::CursorSettings>();
+        renderer.settings.register::<ProgressBarSettings>();
+
+        let mut window_settings = renderer.settings.get::<WindowSettings>();
+        window_settings.grid_valign = GridVAlign::Partial;
+        renderer.settings.set(&window_settings);
+
+        let mut renderer_settings = renderer.settings.get::<RendererSettings>();
+        renderer_settings.scroll_animation_length = 0.0;
+        renderer.settings.set(&renderer_settings);
+
+        let mut base = RenderedWindow::new(BASE_GRID_ID);
+        base.handle_window_draw_command(WindowDrawCommand::Position {
+            grid_position: (0.0, 0.0),
+            grid_size: (20, 5),
+            anchor_info: None,
+            window_type: WindowType::Editor,
+        });
+        let mut editor = RenderedWindow::new(2);
+        editor.handle_window_draw_command(WindowDrawCommand::Position {
+            grid_position: (0.0, 0.0),
+            grid_size: (20, 5),
+            anchor_info: None,
+            window_type: WindowType::Editor,
+        });
+        editor.handle_window_draw_command(WindowDrawCommand::ViewportMargins {
+            top: 1,
+            bottom: 0,
+            left: 0,
+            right: 0,
+        });
+        renderer.rendered_windows.insert(BASE_GRID_ID, base);
+        renderer.rendered_windows.insert(2, editor);
+
+        let grid_scale = renderer.grid_renderer.grid_scale;
+        let line_height = grid_scale.height();
+        let shift = (line_height / 4.0).round().max(2.0);
+        let content_height = 5.0 * line_height - shift;
+        let content_width = 20.0 * grid_scale.width();
+        let content_region =
+            PixelRect::new(PixelPos::ZERO, PixelPos::new(content_width, content_height));
+        let grid_rect = GridRect::new(GridPos::ZERO, GridPos::new(20.0, 5.0));
+        let mut surface = skia_safe::surfaces::raster_n32_premul((
+            content_width.ceil() as i32,
+            content_height.ceil() as i32,
+        ))
+        .unwrap();
+
+        let mut cursor = Cursor::new();
+        cursor.parent_window_id = 2;
+        cursor.grid_position = (0, 4);
+        renderer.cursor_renderer.update_cursor(cursor.clone());
+        renderer.animate_frame(&grid_rect, &content_region, 0.016);
+        renderer.draw_frame(surface.canvas(), &content_region, 0.016);
+
+        assert!((renderer.get_cursor_destination().y - (4.0 * line_height - shift)).abs() < 0.01);
+        let editor_details = renderer.window_regions.iter().find(|d| d.id == 2).unwrap();
+        assert!((editor_details.shift_y_at(line_height * 0.5)).abs() < 0.01);
+        assert!((editor_details.shift_y_at(content_height - 1.0) + shift).abs() < 0.01);
+
+        cursor.grid_position = (0, 1);
+        renderer.cursor_renderer.update_cursor(cursor);
+        renderer.animate_frame(&grid_rect, &content_region, 0.016);
+        renderer.draw_frame(surface.canvas(), &content_region, 0.016);
+
+        assert!((renderer.get_cursor_destination().y - line_height).abs() < 0.01);
+        let editor_details = renderer.window_regions.iter().find(|d| d.id == 2).unwrap();
+        assert!((editor_details.shift_y_at(content_height - 1.0)).abs() < 0.01);
     }
 }

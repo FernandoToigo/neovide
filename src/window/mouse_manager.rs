@@ -232,10 +232,11 @@ impl MouseManager {
                 .window_regions
                 .iter()
                 .rfind(|details| details.region.contains(&window_position))
-                .map_or(0.0, |details| details.pixel_shift_y);
+                .map_or(0.0, |details| details.shift_y_at(window_position.y));
             PixelPos::new(window_details.region.min.x, window_details.region.min.y + shift)
         } else {
-            PixelPos::new(window_details.region.min.x, window_details.grid_top)
+            let inner_shift = window_details.inner_shift_y_at(window_position.y);
+            PixelPos::new(window_details.region.min.x, window_details.grid_top + inner_shift)
         };
         let relative_position = (window_position - grid_origin).to_point();
         (relative_position / *editor_state.grid_scale)
@@ -697,6 +698,8 @@ impl MouseManager {
             region: renderer.window_regions.first().map_or(PixelRect::ZERO, |v| v.region),
             grid_top: renderer.window_regions.first().map_or(0.0, |v| v.grid_top),
             pixel_shift_y: 0.0,
+            inner_shift_y: 0.0,
+            inner_y_range: (0.0, 0.0),
             grid_size: renderer.window_regions.first().map_or(GridSize::ZERO, |v| v.grid_size),
             window_type: crate::editor::WindowType::Editor,
         };

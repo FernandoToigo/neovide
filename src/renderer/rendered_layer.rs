@@ -124,6 +124,8 @@ impl FloatingLayer<'_> {
                 region: regions[i],
                 grid_top: pixel_regions[i].min.y,
                 pixel_shift_y: window.pixel_shift_y,
+                inner_shift_y: 0.0,
+                inner_y_range: (0.0, 0.0),
                 grid_size: window.grid_size,
                 window_type: window.window_type,
             });

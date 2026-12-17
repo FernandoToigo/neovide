@@ -208,6 +208,14 @@ pub struct RenderedWindow {
 
     /// Pixels to move the window down when it is drawn. The renderer sets it each frame.
     pub pixel_shift_y: f32,
+
+    /// Per-window bottom alignment for GridVAlign::Partial so the bottom row stays complete
+    /// when the cursor reaches it or the window scrolls to the end of the buffer.
+    partial_bottom_aligned: bool,
+    scroll_range_changed: bool,
+    partial_shift_target: f32,
+    partial_shift_animation: CriticallyDampedSpringAnimation,
+    partial_shift_delta: f32,
 }
 #[derive(Clone, Debug)]
 pub struct WindowDrawDetails {
@@ -218,6 +226,10 @@ pub struct WindowDrawDetails {
     pub grid_top: f32,
     /// The pixels that the renderer moved this region down from its grid position.
     pub pixel_shift_y: f32,
+    /// Vertical pixel shift applied to scrollable rows inside this window.
+    pub inner_shift_y: f32,
+    /// Visible vertical pixel bounds of the scrollable rows inside this window.
+    pub inner_y_range: (f32, f32),
     pub grid_size: GridSize<u32>,
     pub window_type: WindowType,
 }
@@ -226,6 +238,16 @@ impl WindowDrawDetails {
     pub fn event_grid_id(&self, settings: &Settings) -> u64 {
         if settings.get::<CmdLineSettings>().no_multi_grid { NO_MULTIGRID_GRID_ID } else { self.id }
     }
+
+    pub fn inner_shift_y_at(&self, y: f32) -> f32 {
+        if self.inner_shift_y != 0.0 && y >= self.inner_y_range.0 && y < self.inner_y_range.1 {
+            self.inner_shift_y
+        } else {
+            0.0
+        }
+    }
+
+    pub fn shift_y_at(&self, y: f32) -> f32 { self.pixel_shift_y + self.inner_shift_y_at(y) }
 }
 
 impl RenderedWindow {
@@ -256,7 +278,84 @@ impl RenderedWindow {
             scroll_range: None,
             panel_shadow: None,
             pixel_shift_y: 0.0,
+            partial_bottom_aligned: false,
+            scroll_range_changed: false,
+            partial_shift_target: 0.0,
+            partial_shift_animation: CriticallyDampedSpringAnimation::new(),
+            partial_shift_delta: 0.0,
         }
+    }
+
+    pub fn inner_shift_y(&self) -> f32 {
+        self.partial_shift_target + self.partial_shift_animation.position
+    }
+
+    pub fn inner_shift_y_delta(&self) -> f32 { self.partial_shift_delta }
+
+    fn update_partial_alignment_from_scroll_range(&mut self) {
+        if let Some(range) = self.scroll_range {
+            if range.top_line <= 0.0 {
+                self.partial_bottom_aligned = false;
+            } else if range.bottom_line >= range.line_count {
+                self.partial_bottom_aligned = true;
+            }
+        }
+    }
+
+    /// Updates the inner vertical shift for a bottom window under `GridVAlign::Partial`.
+    /// When `bottom_shift` is present, the scrollable rows stay sticky between top-aligned
+    /// (`0`) and bottom-aligned (`-shift`) so the cursor row is never clipped.
+    pub fn update_partial_shift(
+        &mut self,
+        bottom_shift: Option<f32>,
+        cursor_row: Option<u32>,
+        scroll_animation_length: f32,
+        dt: f32,
+    ) -> bool {
+        let top_margin = self.viewport_margins.top as u32;
+        let bottom_margin = self.viewport_margins.bottom as u32;
+        let bottom_start = self.grid_size.height.saturating_sub(bottom_margin);
+        let inner_size = bottom_start.saturating_sub(top_margin);
+        let range_changed = std::mem::take(&mut self.scroll_range_changed);
+
+        let Some(shift) = bottom_shift.filter(|&s| s > 0.0 && bottom_margin == 0 && inner_size >= 2)
+        else {
+            let before = self.inner_shift_y();
+            self.partial_bottom_aligned = false;
+            self.partial_shift_target = 0.0;
+            self.partial_shift_animation.reset();
+            self.partial_shift_delta = self.inner_shift_y() - before;
+            return false;
+        };
+
+        let first_row = top_margin;
+        let last_row = bottom_start - 1;
+        if let Some(row) = cursor_row {
+            if row >= last_row && row < bottom_start {
+                self.partial_bottom_aligned = true;
+            } else if row == first_row {
+                self.partial_bottom_aligned = false;
+            } else if range_changed {
+                self.update_partial_alignment_from_scroll_range();
+            }
+        } else if range_changed {
+            self.update_partial_alignment_from_scroll_range();
+        }
+
+        let new_target = if self.partial_bottom_aligned { -shift } else { 0.0 };
+        let was_aligned = self.partial_shift_target != 0.0;
+        let is_aligned = new_target != 0.0;
+        let before = self.inner_shift_y();
+        if was_aligned != is_aligned {
+            self.partial_shift_target = new_target;
+            self.partial_shift_animation.position = before - new_target;
+        } else if (self.partial_shift_target - new_target).abs() > f32::EPSILON {
+            self.partial_shift_target = new_target;
+            self.partial_shift_animation.reset();
+        }
+        let animating = self.partial_shift_animation.update(dt, scroll_animation_length);
+        self.partial_shift_delta = self.inner_shift_y() - before;
+        animating
     }
 
     pub fn pixel_region(&self, grid_scale: GridScale) -> PixelRect<f32> {
@@ -473,6 +572,8 @@ impl RenderedWindow {
                 region: pixel_region_box,
                 grid_top: pixel_region_box.min.y,
                 pixel_shift_y: self.pixel_shift_y,
+                inner_shift_y: 0.0,
+                inner_y_range: (0.0, 0.0),
                 grid_size: self.grid_size,
                 window_type: self.window_type,
             };
@@ -495,12 +596,15 @@ impl RenderedWindow {
         );
 
         self.draw_edge_background_surface(root_canvas, window_region_box, grid_scale);
+        let inner_region = self.inner_region(pixel_region_box, grid_scale);
 
         WindowDrawDetails {
             id: self.id,
             region: window_region_box,
             grid_top: pixel_region_box.min.y,
             pixel_shift_y: self.pixel_shift_y,
+            inner_shift_y: self.inner_shift_y(),
+            inner_y_range: (inner_region.top, inner_region.bottom),
             grid_size: self.grid_size,
             window_type: self.window_type,
         }
@@ -733,7 +837,7 @@ impl RenderedWindow {
     fn scroll_offset_pixels(&self, line_height: f32) -> f32 {
         let scroll_offset_lines = self.scroll_animation.position.floor();
         let scroll_offset = scroll_offset_lines - self.scroll_animation.position;
-        (scroll_offset * line_height).round()
+        (scroll_offset * line_height).round() + self.inner_shift_y()
     }
     fn line_for_row(&self, row: u32) -> Option<Rc<RefCell<RenderedLine>>> {
         if self.actual_lines.is_empty() {
@@ -939,7 +1043,10 @@ impl RenderedWindow {
                 }
             }
             WindowDrawCommand::ScrollRange(range) => {
-                self.scroll_range = Some(range);
+                if self.scroll_range != Some(range) {
+                    self.scroll_range = Some(range);
+                    self.scroll_range_changed = true;
+                }
             }
             WindowDrawCommand::PanelShadow(shadow) => {
                 self.panel_shadow = shadow;
@@ -1071,11 +1178,21 @@ impl RenderedWindow {
     /// the window.
     /// Draws the scrollbar thumb at the right edge of the scrollable rows. The winbar and the
     /// other viewport margins stay out of the track.
-    pub fn draw_scrollbar(&self, canvas: &Canvas, grid_scale: GridScale, style: &ScrollbarStyle) {
+    pub fn draw_scrollbar(
+        &self,
+        canvas: &Canvas,
+        grid_scale: GridScale,
+        style: &ScrollbarStyle,
+        clip: Option<PixelRect<f32>>,
+    ) {
         let Some(range) = self.scroll_range else {
             return;
         };
-        let track = self.inner_region(self.pixel_region(grid_scale), grid_scale);
+        let mut track = self.inner_region(self.pixel_region(grid_scale), grid_scale);
+        if let Some(clip) = clip {
+            track.top = track.top.max(clip.min.y);
+            track.bottom = track.bottom.min(clip.max.y);
+        }
         let Some((top, height)) = scrollbar_thumb(
             range,
             self.scroll_animation.position as f64,
@@ -1918,5 +2035,107 @@ mod tests {
         assert_eq!(fixture.hit_window(12.0, 83.0), None);
         fixture.assert_pixel(161, 77, Color::BLUE);
         assert_eq!(fixture.hit_window(161.0, 77.0), Some(fixture.command_line.id));
+    }
+
+    #[test]
+    fn partial_shift_follows_cursor_at_edges_and_stays_sticky() {
+        let mut window = positioned_rendered_window(2, 0.0, (10, 5));
+        window.handle_window_draw_command(WindowDrawCommand::ViewportMargins {
+            top: 1,
+            bottom: 0,
+            left: 0,
+            right: 0,
+        });
+
+        window.update_partial_shift(Some(6.0), Some(2), 0.0, 0.016);
+        assert_eq!(window.inner_shift_y(), 0.0);
+
+        // Reaching the clipped bottom row shifts the scrollable area up.
+        window.update_partial_shift(Some(6.0), Some(4), 0.0, 0.016);
+        assert_eq!(window.inner_shift_y(), -6.0);
+
+        // Moving to an interior row keeps the current alignment so the view does not jump.
+        window.update_partial_shift(Some(6.0), Some(3), 0.0, 0.016);
+        assert_eq!(window.inner_shift_y(), -6.0);
+
+        // Reaching the clipped top scrollable row returns to top alignment.
+        window.update_partial_shift(Some(6.0), Some(1), 0.0, 0.016);
+        assert_eq!(window.inner_shift_y(), 0.0);
+
+        // Leaving GridVAlign::Partial or moving off the bottom clears the shift.
+        window.update_partial_shift(Some(6.0), Some(4), 0.0, 0.016);
+        assert_eq!(window.inner_shift_y(), -6.0);
+        window.update_partial_shift(None, Some(4), 0.0, 0.016);
+        assert_eq!(window.inner_shift_y(), 0.0);
+    }
+
+    #[test]
+    fn partial_shift_tracks_scroll_range_boundaries_without_overriding_cursor() {
+        let mut window = positioned_rendered_window(2, 0.0, (10, 5));
+        window.handle_window_draw_command(WindowDrawCommand::ViewportMargins {
+            top: 1,
+            bottom: 0,
+            left: 0,
+            right: 0,
+        });
+
+        // Scrolling an unfocused window to the end of a long buffer bottom-aligns it.
+        window.handle_window_draw_command(WindowDrawCommand::ScrollRange(range(10.0, 14.0, 14.0)));
+        window.update_partial_shift(Some(6.0), None, 0.0, 0.016);
+        assert_eq!(window.inner_shift_y(), -6.0);
+
+        // Cursor on the first scrollable row overrides EOF alignment and stays sticky on interior moves.
+        window.update_partial_shift(Some(6.0), Some(1), 0.0, 0.016);
+        assert_eq!(window.inner_shift_y(), 0.0);
+        window.update_partial_shift(Some(6.0), Some(2), 0.0, 0.016);
+        assert_eq!(window.inner_shift_y(), 0.0);
+
+        // Switching to a short buffer starting at line 0 resets alignment to top.
+        window.update_partial_shift(Some(6.0), Some(4), 0.0, 0.016);
+        assert_eq!(window.inner_shift_y(), -6.0);
+        window.handle_window_draw_command(WindowDrawCommand::ScrollRange(range(0.0, 3.0, 3.0)));
+        window.update_partial_shift(Some(6.0), Some(2), 0.0, 0.016);
+        assert_eq!(window.inner_shift_y(), 0.0);
+    }
+
+    #[test]
+    fn partial_shift_keeps_winbar_fixed_and_clips_top_scrollable_row() {
+        let mut window = positioned_rendered_window(2, 0.0, (10, 4));
+        window.handle_window_draw_command(WindowDrawCommand::ViewportMargins {
+            top: 1,
+            bottom: 0,
+            left: 0,
+            right: 0,
+        });
+        paint_background_row(&mut window, 0, &[(0..10, Color::RED)]);
+        paint_background_row(&mut window, 1, &[(0..10, Color::GREEN)]);
+        paint_background_row(&mut window, 2, &[(0..10, Color::BLUE)]);
+        paint_background_row(&mut window, 3, &[(0..10, Color::YELLOW)]);
+        window.flush(&RendererSettings::default());
+
+        window.update_partial_shift(Some(6.0), Some(3), 0.0, 0.016);
+        assert_eq!(window.inner_shift_y(), -6.0);
+
+        let content_region = PixelRect::new(PixelPos::ZERO, PixelPos::new(80.0, 58.0));
+        let mut surface = skia_safe::surfaces::raster_n32_premul((80, 58)).unwrap();
+        let canvas = surface.canvas();
+        canvas.clear(Color::BLACK);
+        let details =
+            window.draw(canvas, Color::BLACK, grid_scale(), Some(content_region), false, None);
+
+        let pixels = surface.peek_pixels().unwrap();
+        // Row 0 (winbar) stays fixed at [0, 16).
+        assert_eq!(pixels.get_color((4, 0)), Color::RED);
+        assert_eq!(pixels.get_color((4, 15)), Color::RED);
+        // Row 1 is shifted up 6px to [10, 26) and clipped at winbar bottom 16 -> visible at [16, 26).
+        assert_eq!(pixels.get_color((4, 16)), Color::GREEN);
+        assert_eq!(pixels.get_color((4, 25)), Color::GREEN);
+        // Row 2 occupies [26, 42), row 3 occupies [42, 58) completely unclipped.
+        assert_eq!(pixels.get_color((4, 26)), Color::BLUE);
+        assert_eq!(pixels.get_color((4, 42)), Color::YELLOW);
+        assert_eq!(pixels.get_color((4, 57)), Color::YELLOW);
+
+        assert_eq!(details.shift_y_at(8.0), 0.0);
+        assert_eq!(details.shift_y_at(45.0), -6.0);
     }
 }

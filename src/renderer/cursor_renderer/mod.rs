@@ -302,6 +302,8 @@ impl CursorRenderer {
 
     pub fn update_cursor(&mut self, new_cursor: Cursor) { self.cursor = new_cursor; }
 
+    pub fn cursor(&self) -> &Cursor { &self.cursor }
+
     /// The cursor moves to its next destination at once. Call it in the same draw command batch
     /// as the cursor update of that move.
     pub fn skip_next_animation(&mut self) { self.skip_animation = true; }
@@ -347,7 +349,7 @@ impl CursorRenderer {
         let previous_destination = self.destination;
         let mut scroll_delta = PixelVec::ZERO;
         let new_cursor_pos = if let Some(window) = windows.get(&self.cursor.parent_window_id) {
-            let destination_at = |scroll: f32| {
+            let destination_at = |scroll: f32, inner_shift_y: f32| {
                 let mut grid = cursor_grid_position_f + window.grid_current_position.to_vector();
                 grid.y -= scroll;
 
@@ -365,6 +367,16 @@ impl CursorRenderer {
 
                 let mut pixel = grid * grid_scale;
                 pixel.y += window.pixel_shift_y;
+                let bottom_start = window
+                    .grid_size
+                    .height
+                    .saturating_sub(window.viewport_margins.bottom as u32)
+                    as u64;
+                if cursor_grid_position.y >= window.viewport_margins.top
+                    && cursor_grid_position.y < bottom_start
+                {
+                    pixel.y += inner_shift_y;
+                }
                 if let Some(band) = bottom_band
                     && window.id == BASE_GRID_ID
                     && pixel.y > band.split_y - 0.5
@@ -375,9 +387,13 @@ impl CursorRenderer {
             };
 
             let scroll = window.scroll_animation.position;
-            self.destination = destination_at(scroll);
-            scroll_delta =
-                self.destination - destination_at(scroll - window.scroll_animation_delta);
+            let inner_shift = window.inner_shift_y();
+            self.destination = destination_at(scroll, inner_shift);
+            scroll_delta = self.destination
+                - destination_at(
+                    scroll - window.scroll_animation_delta,
+                    inner_shift - window.inner_shift_y_delta(),
+                );
             Some((window.id, cursor_grid_position))
         } else {
             self.destination = cursor_grid_position_f * grid_scale;
