@@ -29,6 +29,7 @@ use itertools::Itertools;
 use progress_bar::ProgressBar;
 use progress_bar::ProgressBarSettings;
 pub use rendered_window::RenderedWindow;
+use rendered_window::ScrollbarStyle;
 pub use rendered_window::WindowDrawCommand;
 pub use rendered_window::WindowDrawDetails;
 use skia_safe::Canvas;
@@ -134,6 +135,13 @@ pub struct RendererSettings {
     text_contrast: f32,
     experimental_layer_grouping: bool,
     pixel_geometry: PixelGeometry,
+    /// Draws a scrollbar thumb at the right edge of each window. It moves with the scroll
+    /// animation.
+    scrollbar: bool,
+    /// The width of the scrollbar thumb, in logical pixels.
+    scrollbar_width: f32,
+    /// The opacity of the scrollbar thumb, which has the default foreground colour.
+    scrollbar_opacity: f32,
 }
 
 impl Default for RendererSettings {
@@ -158,6 +166,9 @@ impl Default for RendererSettings {
             text_contrast: 0.5,
             experimental_layer_grouping: false,
             pixel_geometry: PixelGeometry::default(),
+            scrollbar: false,
+            scrollbar_width: 4.0,
+            scrollbar_opacity: 0.25,
         }
     }
 }
@@ -329,6 +340,7 @@ impl Renderer {
         for window in self.rendered_windows.values_mut() {
             window.pixel_shift_y = 0.0;
         }
+        let window_settings = self.settings.get::<WindowSettings>();
         let bottom_band = if window_settings.grid_valign == GridVAlign::Partial {
             find_bottom_band(&self.rendered_windows, grid_scale, content_region)
         } else {
@@ -416,6 +428,14 @@ impl Renderer {
             (root_windows, floating_layers)
         };
 
+        let scrollbar = settings.scrollbar.then(|| {
+            let foreground = self.grid_renderer.default_style.colors.foreground;
+            let color = foreground.unwrap_or(Color4f::new(1.0, 1.0, 1.0, 1.0));
+            ScrollbarStyle {
+                width: settings.scrollbar_width * self.os_scale_factor as f32,
+                color: Color4f { a: settings.scrollbar_opacity.clamp(0.0, 1.0), ..color },
+            }
+        });
         let max_root_x = max_window_max_x(&root_windows, grid_scale);
         let root_window_regions = root_windows
             .into_iter()
@@ -438,6 +458,11 @@ impl Renderer {
                         rightmost_root_window,
                         bottom_fill_y,
                     );
+                    if let Some(style) = &scrollbar
+                        && window.id != BASE_GRID_ID
+                    {
+                        window.draw_scrollbar(root_canvas, grid_scale, style);
+                    }
                     root_canvas.restore();
                     if let Some(clip) = clip {
                         details.region.min.y = details.region.min.y.max(clip.min.y);
