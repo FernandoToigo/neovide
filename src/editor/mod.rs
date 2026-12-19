@@ -96,7 +96,7 @@ impl StartupMessageCapture {
     fn is_active(self) -> bool { self != Self::Finished }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SortOrder {
     pub z_index: u64,
     composition_order: u64,

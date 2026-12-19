@@ -359,12 +359,24 @@ impl Renderer {
         };
         self.bottom_band = bottom_band;
         if let Some(band) = bottom_band {
-            // A float that reaches into the band moves up with it, so that it stays complete.
-            for window in self.rendered_windows.values_mut() {
-                if window.anchor_info.is_some()
-                    && window.pixel_region(grid_scale).max.y > band.split_y + 0.5
-                {
-                    window.pixel_shift_y = -band.shift;
+            let float_shifts = self
+                .rendered_windows
+                .values()
+                .filter(|window| window.anchor_info.is_some())
+                .map(|window| {
+                    let region = window.pixel_region(grid_scale);
+                    // A float that reaches into the band moves up with it, so that it stays
+                    // complete.
+                    let band_shift =
+                        if region.max.y > band.split_y + 0.5 { -band.shift } else { 0.0 };
+                    let attached_shift =
+                        attached_inner_shift(&self.rendered_windows, window, region, grid_scale);
+                    (window.id, band_shift.min(attached_shift))
+                })
+                .collect_vec();
+            for (id, shift) in float_shifts {
+                if let Some(window) = self.rendered_windows.get_mut(&id) {
+                    window.pixel_shift_y = shift;
                 }
             }
         }
@@ -961,6 +973,38 @@ fn is_bottom_partial_window(
         && (window.pixel_region(grid_scale).max.y - (band.split_y + band.shift)).abs() < 0.5
 }
 
+/// The shift of the scrollable rows under a float: the `inner_shift_y` of the root window that
+/// the float is attached to, directly or through other floats. The float moves with the text, but
+/// not above the scrollable rows, so that it does not cover a top margin such as the winbar.
+fn attached_inner_shift(
+    windows: &HashMap<u64, RenderedWindow>,
+    float: &RenderedWindow,
+    float_region: PixelRect<f32>,
+    grid_scale: GridScale,
+) -> f32 {
+    let mut parent_id = match &float.anchor_info {
+        Some(anchor) => anchor.anchor_grid_id,
+        None => return 0.0,
+    };
+    // The depth limit stops a chain of anchors that forms a loop.
+    for _ in 0..windows.len() {
+        let Some(parent) = windows.get(&parent_id) else {
+            return 0.0;
+        };
+        if let Some(anchor) = &parent.anchor_info {
+            parent_id = anchor.anchor_grid_id;
+            continue;
+        }
+        let shift = parent.inner_shift_y();
+        if shift == 0.0 {
+            return 0.0;
+        }
+        let inner_top = parent.inner_region(parent.pixel_region(grid_scale), grid_scale).top;
+        return shift.max(inner_top - float_region.min.y).min(0.0);
+    }
+    0.0
+}
+
 pub fn is_rightmost_window_edge(region_max_x: f32, max_x: f32) -> bool {
     max_x.is_finite() && (region_max_x - max_x).abs() <= f32::EPSILON
 }
@@ -1078,6 +1122,9 @@ mod tests {
 
     use super::*;
     use crate::bridge::MessageKind;
+    use crate::bridge::WindowAnchor;
+    use crate::editor::AnchorInfo;
+    use crate::editor::SortOrder;
 
     fn create_renderer() -> Renderer {
         let settings = Arc::new(Settings::new());
@@ -1542,5 +1589,98 @@ mod tests {
         assert!((renderer.get_cursor_destination().y - line_height).abs() < 0.01);
         let editor_details = renderer.window_regions.iter().find(|d| d.id == 2).unwrap();
         assert!((editor_details.shift_y_at(content_height - 1.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn partial_valign_moves_floats_with_the_shifted_rows_of_their_window() {
+        let mut renderer = create_renderer();
+        renderer.settings.register::<cursor_renderer::CursorSettings>();
+        renderer.settings.register::<ProgressBarSettings>();
+
+        let mut window_settings = renderer.settings.get::<WindowSettings>();
+        window_settings.grid_valign = GridVAlign::Partial;
+        renderer.settings.set(&window_settings);
+
+        let mut renderer_settings = renderer.settings.get::<RendererSettings>();
+        renderer_settings.scroll_animation_length = 0.0;
+        renderer.settings.set(&renderer_settings);
+
+        let root = |id: u64| {
+            let mut window = RenderedWindow::new(id);
+            window.handle_window_draw_command(WindowDrawCommand::Position {
+                grid_position: (0.0, 0.0),
+                grid_size: (20, 8),
+                anchor_info: None,
+                window_type: WindowType::Editor,
+            });
+            window
+        };
+        let float = |id: u64, anchor_grid_id: u64, row: f64, height: u64| {
+            let mut window = RenderedWindow::new(id);
+            window.handle_window_draw_command(WindowDrawCommand::Position {
+                grid_position: (0.0, row),
+                grid_size: (10, height),
+                anchor_info: Some(AnchorInfo {
+                    anchor_grid_id,
+                    anchor_type: WindowAnchor::Absolute,
+                    anchor_left: 0.0,
+                    anchor_top: row,
+                    sort_order: SortOrder::default(),
+                }),
+                window_type: WindowType::Editor,
+            });
+            window
+        };
+        let mut editor = root(2);
+        editor.handle_window_draw_command(WindowDrawCommand::ViewportMargins {
+            top: 1,
+            bottom: 0,
+            left: 0,
+            right: 0,
+        });
+        renderer.rendered_windows.insert(BASE_GRID_ID, root(BASE_GRID_ID));
+        renderer.rendered_windows.insert(2, editor);
+        // A float above the cursor, a float on the top scrollable row, a float attached to the
+        // first float, and a float of the base grid.
+        renderer.rendered_windows.insert(3, float(3, 2, 3.0, 2));
+        renderer.rendered_windows.insert(4, float(4, 2, 1.0, 1));
+        renderer.rendered_windows.insert(5, float(5, 3, 5.0, 1));
+        renderer.rendered_windows.insert(6, float(6, BASE_GRID_ID, 2.0, 1));
+
+        let grid_scale = renderer.grid_renderer.grid_scale;
+        let line_height = grid_scale.height();
+        let shift = (line_height / 4.0).round().max(2.0);
+        let content_height = 8.0 * line_height - shift;
+        let content_width = 20.0 * grid_scale.width();
+        let content_region =
+            PixelRect::new(PixelPos::ZERO, PixelPos::new(content_width, content_height));
+        let grid_rect = GridRect::new(GridPos::ZERO, GridPos::new(20.0, 8.0));
+        let mut surface = skia_safe::surfaces::raster_n32_premul((
+            content_width.ceil() as i32,
+            content_height.ceil() as i32,
+        ))
+        .unwrap();
+
+        let mut frame = |renderer: &mut Renderer, cursor_row: u64| {
+            let mut cursor = Cursor::new();
+            cursor.parent_window_id = 2;
+            cursor.grid_position = (0, cursor_row);
+            renderer.cursor_renderer.update_cursor(cursor);
+            renderer.animate_frame(&grid_rect, &content_region, 0.016);
+            renderer.draw_frame(surface.canvas(), &content_region, 0.016);
+        };
+        let top_of = |renderer: &Renderer, id: u64| {
+            renderer.window_regions.iter().find(|details| details.id == id).unwrap().grid_top
+        };
+
+        frame(&mut renderer, 7);
+        assert!((top_of(&renderer, 3) - (3.0 * line_height - shift)).abs() < 0.01);
+        assert!((top_of(&renderer, 4) - line_height).abs() < 0.01);
+        assert!((top_of(&renderer, 5) - (5.0 * line_height - shift)).abs() < 0.01);
+        assert!((top_of(&renderer, 6) - 2.0 * line_height).abs() < 0.01);
+
+        frame(&mut renderer, 1);
+        assert!((top_of(&renderer, 3) - 3.0 * line_height).abs() < 0.01);
+        assert!((top_of(&renderer, 5) - 5.0 * line_height).abs() < 0.01);
     }
 }
