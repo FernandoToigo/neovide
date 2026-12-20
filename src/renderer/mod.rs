@@ -359,7 +359,7 @@ impl Renderer {
         };
         self.bottom_band = bottom_band;
         if let Some(band) = bottom_band {
-            let float_shifts = self
+            let mut float_shifts = self
                 .rendered_windows
                 .values()
                 .filter(|window| window.anchor_info.is_some())
@@ -371,12 +371,19 @@ impl Renderer {
                         if region.max.y > band.split_y + 0.5 { -band.shift } else { 0.0 };
                     let attached_shift =
                         attached_inner_shift(&self.rendered_windows, window, region, grid_scale);
-                    (window.id, band_shift.min(attached_shift))
+                    FloatShift {
+                        id: window.id,
+                        region,
+                        hidden: window.hidden,
+                        band_shift,
+                        attached_shift,
+                    }
                 })
                 .collect_vec();
-            for (id, shift) in float_shifts {
-                if let Some(window) = self.rendered_windows.get_mut(&id) {
-                    window.pixel_shift_y = shift;
+            stack_on_band_floats(&mut float_shifts);
+            for float in float_shifts {
+                if let Some(window) = self.rendered_windows.get_mut(&float.id) {
+                    window.pixel_shift_y = float.band_shift.min(float.attached_shift);
                 }
             }
         }
@@ -1003,6 +1010,36 @@ fn attached_inner_shift(
         return shift.max(inner_top - float_region.min.y).min(0.0);
     }
     0.0
+}
+
+struct FloatShift {
+    id: u64,
+    region: PixelRect<f32>,
+    hidden: bool,
+    band_shift: f32,
+    attached_shift: f32,
+}
+
+/// A float that rests on top of a visible float in the bottom band moves up with the band, so
+/// that the lower float does not slide under it. The command-line completion menu rests on the
+/// message row this way.
+fn stack_on_band_floats(floats: &mut [FloatShift]) {
+    // From the bottom up, so that a whole stack of floats moves together.
+    floats.sort_by(|a, b| b.region.max.y.total_cmp(&a.region.max.y));
+    for i in 0..floats.len() {
+        let region = floats[i].region;
+        let support_shift = floats[..i]
+            .iter()
+            .filter(|below| {
+                !below.hidden
+                    && (below.region.min.y - region.max.y).abs() < 0.5
+                    && below.region.min.x < region.max.x
+                    && region.min.x < below.region.max.x
+            })
+            .map(|below| below.band_shift)
+            .fold(0.0, f32::min);
+        floats[i].band_shift = floats[i].band_shift.min(support_shift);
+    }
 }
 
 pub fn is_rightmost_window_edge(region_max_x: f32, max_x: f32) -> bool {
@@ -1682,5 +1719,91 @@ mod tests {
         frame(&mut renderer, 1);
         assert!((top_of(&renderer, 3) - 3.0 * line_height).abs() < 0.01);
         assert!((top_of(&renderer, 5) - 5.0 * line_height).abs() < 0.01);
+    }
+
+    #[test]
+    fn partial_valign_moves_floats_that_rest_on_the_message_row() {
+        let mut renderer = create_renderer();
+        renderer.settings.register::<cursor_renderer::CursorSettings>();
+        renderer.settings.register::<ProgressBarSettings>();
+
+        let mut window_settings = renderer.settings.get::<WindowSettings>();
+        window_settings.grid_valign = GridVAlign::Partial;
+        renderer.settings.set(&window_settings);
+
+        let mut renderer_settings = renderer.settings.get::<RendererSettings>();
+        renderer_settings.scroll_animation_length = 0.0;
+        renderer.settings.set(&renderer_settings);
+
+        let root = |id: u64| {
+            let mut window = RenderedWindow::new(id);
+            window.handle_window_draw_command(WindowDrawCommand::Position {
+                grid_position: (0.0, 0.0),
+                grid_size: (20, 8),
+                anchor_info: None,
+                window_type: WindowType::Editor,
+            });
+            window
+        };
+        let float = |id: u64, row: f64, size: (u64, u64), window_type: WindowType| {
+            let mut window = RenderedWindow::new(id);
+            window.handle_window_draw_command(WindowDrawCommand::Position {
+                grid_position: (0.0, row),
+                grid_size: size,
+                anchor_info: Some(AnchorInfo {
+                    anchor_grid_id: BASE_GRID_ID,
+                    anchor_type: WindowAnchor::NorthWest,
+                    anchor_left: 0.0,
+                    anchor_top: row,
+                    sort_order: SortOrder::default(),
+                }),
+                window_type,
+            });
+            window
+        };
+        // 'cmdheight' is 0: the editor fills the grid, and the message row covers its last row.
+        // Neovim gives the message grid the full height of the default grid.
+        renderer.rendered_windows.insert(BASE_GRID_ID, root(BASE_GRID_ID));
+        renderer.rendered_windows.insert(2, root(2));
+        let message = WindowType::Message { scrolled: false };
+        renderer.rendered_windows.insert(3, float(3, 7.0, (20, 8), message));
+        // A completion menu on the message row, a float on that menu, and a float with a gap
+        // below it.
+        renderer.rendered_windows.insert(4, float(4, 4.0, (10, 3), WindowType::Editor));
+        renderer.rendered_windows.insert(5, float(5, 2.0, (10, 2), WindowType::Editor));
+        renderer.rendered_windows.insert(6, float(6, 0.0, (10, 1), WindowType::Editor));
+
+        let grid_scale = renderer.grid_renderer.grid_scale;
+        let line_height = grid_scale.height();
+        let shift = (line_height / 4.0).round().max(2.0);
+        let content_height = 8.0 * line_height - shift;
+        let content_width = 20.0 * grid_scale.width();
+        let content_region =
+            PixelRect::new(PixelPos::ZERO, PixelPos::new(content_width, content_height));
+        let grid_rect = GridRect::new(GridPos::ZERO, GridPos::new(20.0, 8.0));
+        let mut surface = skia_safe::surfaces::raster_n32_premul((
+            content_width.ceil() as i32,
+            content_height.ceil() as i32,
+        ))
+        .unwrap();
+
+        let mut frame = |renderer: &mut Renderer| {
+            renderer.animate_frame(&grid_rect, &content_region, 0.016);
+            renderer.draw_frame(surface.canvas(), &content_region, 0.016);
+        };
+        let top_of = |renderer: &Renderer, id: u64| {
+            renderer.window_regions.iter().find(|details| details.id == id).unwrap().grid_top
+        };
+
+        frame(&mut renderer);
+        assert!((top_of(&renderer, 3) - (7.0 * line_height - shift)).abs() < 0.01);
+        assert!((top_of(&renderer, 4) - (4.0 * line_height - shift)).abs() < 0.01);
+        assert!((top_of(&renderer, 5) - (2.0 * line_height - shift)).abs() < 0.01);
+        assert!(top_of(&renderer, 6).abs() < 0.01);
+
+        // A hidden message row does not move the menu.
+        renderer.rendered_windows.get_mut(&3).unwrap().hidden = true;
+        frame(&mut renderer);
+        assert!((top_of(&renderer, 4) - 4.0 * line_height).abs() < 0.01);
     }
 }
